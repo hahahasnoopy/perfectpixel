@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import UniformTypeIdentifiers
 
 final class PerfectPixelFloatingApp: NSObject, NSApplicationDelegate {
@@ -23,6 +24,7 @@ final class PerfectPixelFloatingApp: NSObject, NSApplicationDelegate {
     let menu = NSMenu()
     menu.addItem(NSMenuItem(title: "Show Overlay", action: #selector(showOverlay), keyEquivalent: ""))
     menu.addItem(NSMenuItem(title: "Open Image...", action: #selector(openImage), keyEquivalent: "o"))
+    menu.addItem(NSMenuItem(title: "Open Figma...", action: #selector(openFigma), keyEquivalent: "f"))
     menu.addItem(NSMenuItem(title: "Toggle Click-Through", action: #selector(toggleClickThrough), keyEquivalent: "t"))
     menu.addItem(NSMenuItem(title: "Reset Overlay", action: #selector(resetOverlay), keyEquivalent: "r"))
     menu.addItem(.separator())
@@ -40,6 +42,10 @@ final class PerfectPixelFloatingApp: NSObject, NSApplicationDelegate {
     overlayController.openImage()
   }
 
+  @objc private func openFigma() {
+    overlayController.openFigma()
+  }
+
   @objc private func toggleClickThrough() {
     overlayController.toggleClickThrough()
   }
@@ -55,6 +61,10 @@ final class PerfectPixelFloatingApp: NSObject, NSApplicationDelegate {
 
 final class OverlayWindowController: NSWindowController {
   private let overlayView = OverlayView()
+  private let figmaClient = FigmaClient()
+  private let tokenStore = KeychainTokenStore()
+  private var figmaImportController: FigmaImportWindowController?
+  private var figmaImportRequestID = 0
   private var clickThroughMonitor: Any?
 
   init() {
@@ -73,12 +83,15 @@ final class OverlayWindowController: NSWindowController {
     panel.isMovableByWindowBackground = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
     panel.contentView = overlayView
-    panel.minSize = NSSize(width: 280, height: 220)
+    panel.minSize = NSSize(width: 180, height: 140)
 
     super.init(window: panel)
 
     overlayView.onRequestOpenImage = { [weak self] in
       self?.openImage()
+    }
+    overlayView.onRequestOpenFigma = { [weak self] in
+      self?.openFigma()
     }
     overlayView.onClickThroughChanged = { [weak self] enabled in
       self?.updateClickThrough(enabled)
@@ -154,6 +167,112 @@ final class OverlayWindowController: NSWindowController {
     }
   }
 
+  func openFigma() {
+    window?.ignoresMouseEvents = false
+    showWindow(nil)
+
+    if let existingController = figmaImportController {
+      presentFigmaDialog(existingController)
+      return
+    }
+
+    let importController = FigmaImportWindowController(savedToken: tokenStore.loadToken())
+    importController.onImport = { [weak self, weak importController] urlString, token, shouldSaveToken in
+      guard let importController else { return }
+      self?.importFigmaNode(urlString: urlString, token: token, shouldSaveToken: shouldSaveToken, dialog: importController)
+    }
+    importController.onCancel = { [weak self, weak importController] in
+      guard let importController else { return }
+      self?.closeFigmaDialog(importController)
+    }
+    importController.onClosed = { [weak self, weak importController] in
+      guard let self, let importController, self.figmaImportController === importController else { return }
+      self.invalidateFigmaDialog(importController)
+      self.figmaImportController = nil
+    }
+
+    figmaImportController = importController
+    presentFigmaDialog(importController)
+  }
+
+  private func presentFigmaDialog(_ importController: FigmaImportWindowController) {
+    guard let dialogWindow = importController.window else { return }
+    if let parentFrame = window?.frame {
+      dialogWindow.setFrameOrigin(NSPoint(
+        x: parentFrame.midX - dialogWindow.frame.width / 2,
+        y: parentFrame.midY - dialogWindow.frame.height / 2
+      ))
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    dialogWindow.level = .floating
+    dialogWindow.makeKeyAndOrderFront(nil)
+    importController.focusURLField()
+  }
+
+  private func importFigmaNode(urlString: String, token: String, shouldSaveToken: Bool, dialog: FigmaImportWindowController) {
+    let reference: FigmaNodeReference
+    do {
+      reference = try FigmaNodeReference.parse(urlString)
+    } catch {
+      dialog.showError(error.localizedDescription)
+      return
+    }
+
+    let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedToken.isEmpty else {
+      dialog.showError(FigmaImportError.missingToken.localizedDescription)
+      return
+    }
+
+    dialog.setLoading(true, message: "Importing Figma node...")
+    figmaImportRequestID += 1
+    let requestID = figmaImportRequestID
+    figmaClient.downloadNodeImage(reference: reference, token: trimmedToken) { [weak self, weak dialog] result in
+      DispatchQueue.main.async {
+        guard let self, let dialog else { return }
+        guard self.figmaImportController === dialog, self.figmaImportRequestID == requestID else { return }
+        dialog.setLoading(false, message: "")
+
+        switch result {
+        case .success(let image):
+          if shouldSaveToken {
+            do {
+              try self.tokenStore.saveToken(trimmedToken)
+            } catch {
+              dialog.showError("Imported image, but token could not be saved.")
+              return
+            }
+          } else {
+            self.tokenStore.deleteToken()
+          }
+
+          self.overlayView.loadImage(image, title: "Figma \(reference.nodeId)", shouldFit: false)
+          self.window?.ignoresMouseEvents = false
+          self.window?.orderFrontRegardless()
+          self.closeFigmaDialog(dialog)
+        case .failure(let error):
+          dialog.showError(error.localizedDescription)
+        }
+      }
+    }
+  }
+
+  private func closeFigmaDialog(_ dialog: FigmaImportWindowController) {
+    if figmaImportController === dialog {
+      invalidateFigmaDialog(dialog)
+      figmaImportController = nil
+    }
+    dialog.close()
+  }
+
+  private func invalidateFigmaDialog(_ dialog: FigmaImportWindowController) {
+    figmaImportRequestID += 1
+    dialog.onImport = nil
+    dialog.onCancel = nil
+    dialog.onClosed = nil
+    dialog.setLoading(false, message: "")
+  }
+
   func toggleClickThrough() {
     overlayView.setClickThrough(!overlayView.isClickThrough)
   }
@@ -173,21 +292,34 @@ app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
 
+enum ResizeDirection {
+  case top, bottom, left, right
+  case topLeft, topRight, bottomLeft, bottomRight
+}
+
+private final class OverlayImageView: NSImageView {
+  override var intrinsicContentSize: NSSize {
+    NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+  }
+}
+
 final class OverlayView: NSView {
   var onRequestOpenImage: (() -> Void)?
+  var onRequestOpenFigma: (() -> Void)?
   var onClickThroughChanged: ((Bool) -> Void)?
   var onRequestClose: (() -> Void)?
 
   private(set) var controlsWidth: CGFloat = 280
   private let imageCanvasView = NSView()
   private let controlsView = NSStackView()
-  private let imageView = NSImageView()
+  private let imageView = OverlayImageView()
   private let imageMaskLayer = CAShapeLayer()
   private let revealSlider = RevealSliderView()
   private let handleView = DragHandleView()
   private let titleLabel = NSTextField(labelWithString: "PerfectPixel Floating")
   private let hintLabel = NSTextField(labelWithString: "Drop a design image")
   private let openButton = NSButton(title: "Open", target: nil, action: nil)
+  private let figmaButton = NSButton(title: "Figma", target: nil, action: nil)
   private let lockButton = NSButton(checkboxWithTitle: "Lock", target: nil, action: nil)
   private let clickThroughButton = NSButton(checkboxWithTitle: "Click-through", target: nil, action: nil)
   private let fitButton = NSButton(title: "Fit", target: nil, action: nil)
@@ -201,6 +333,8 @@ final class OverlayView: NSView {
 
   private(set) var isClickThrough = false
   private var isLocked = false
+  private let resizeEdgeThickness: CGFloat = 12
+  private var resizeDirection: ResizeDirection?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -249,24 +383,40 @@ final class OverlayView: NSView {
     return true
   }
 
-  // MARK: - Hit testing: redirect image area clicks to self for dragging
+  // MARK: - Hit testing: resize zones first, then controls, then dragging
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    guard let hitView = super.hitTest(point) else { return nil }
     let localPoint = convert(point, from: nil)
-    // 点击在 controlsView 内 → 正常交给子控件处理
-    if controlsView.frame.contains(localPoint) {
-      return hitView
+
+    // 1. 边缘缩放区域 → 优先处理窗口缩放（无论子视图如何）
+    if resizeDirectionAt(localPoint) != nil {
+      return self
     }
-    if hitView === revealSlider {
-      return hitView
+
+    // 2. 必须在 bounds 内才继续
+    guard bounds.contains(localPoint) else { return nil }
+
+    // 3. 尝试子视图命中测试
+    if let hitView = super.hitTest(point) {
+      // 控件区域 → 交给子控件（按钮、滑块等）
+      if controlsView.frame.contains(localPoint) {
+        return hitView
+      }
+      // revealSlider → 交给它处理
+      if hitView === revealSlider {
+        return hitView
+      }
     }
-    // 点击在图片区域 → 让 OverlayView 自己处理（拖动窗口用）
+
+    // 4. 图片区域或空白区域 → 交给 OverlayView（用于拖动窗口）
     return self
   }
 
   func shouldReceiveMouse(at windowPoint: NSPoint) -> Bool {
     let localPoint = convert(windowPoint, from: nil)
+    if resizeDirectionAt(localPoint) != nil {
+      return true
+    }
     if controlsView.frame.contains(localPoint) {
       return true
     }
@@ -286,6 +436,7 @@ final class OverlayView: NSView {
     window?.makeKey()
     dragStartScreenLocation = NSEvent.mouseLocation
     dragStartFrame = window?.frame
+    resizeDirection = resizeDirectionAt(convert(event.locationInWindow, from: nil))
   }
 
   override func mouseDragged(with event: NSEvent) {
@@ -298,6 +449,11 @@ final class OverlayView: NSView {
       return
     }
 
+    if let direction = resizeDirection {
+      resizeWindow(direction: direction, from: startFrame, startLocation: startLocation)
+      return
+    }
+
     let currentLocation = NSEvent.mouseLocation
     let dx = currentLocation.x - startLocation.x
     let dy = currentLocation.y - startLocation.y
@@ -307,6 +463,93 @@ final class OverlayView: NSView {
   override func mouseUp(with event: NSEvent) {
     dragStartScreenLocation = nil
     dragStartFrame = nil
+    resizeDirection = nil
+  }
+
+  // MARK: - Resize & Cursor
+
+  private func resizeDirectionAt(_ point: NSPoint) -> ResizeDirection? {
+    let t = resizeEdgeThickness
+    let nearLeft = point.x < t
+    let nearRight = point.x > bounds.width - t
+    let nearTop = point.y > bounds.height - t
+    let nearBottom = point.y < t
+
+    if nearTop && nearLeft { return .topLeft }
+    if nearTop && nearRight { return .topRight }
+    if nearBottom && nearLeft { return .bottomLeft }
+    if nearBottom && nearRight { return .bottomRight }
+    if nearTop { return .top }
+    if nearBottom { return .bottom }
+    if nearLeft { return .left }
+    if nearRight { return .right }
+    return nil
+  }
+
+  private func resizeWindow(direction: ResizeDirection, from startFrame: NSRect, startLocation: NSPoint) {
+    let currentLocation = NSEvent.mouseLocation
+    let dx = currentLocation.x - startLocation.x
+    let dy = currentLocation.y - startLocation.y
+    let minSize = window?.minSize ?? NSSize(width: 180, height: 140)
+
+    var newFrame = startFrame
+    switch direction {
+    case .left:
+      newFrame.origin.x += dx
+      newFrame.size.width = max(startFrame.width - dx, minSize.width)
+    case .right:
+      newFrame.size.width = max(startFrame.width + dx, minSize.width)
+    case .bottom:
+      newFrame.origin.y += dy
+      newFrame.size.height = max(startFrame.height - dy, minSize.height)
+    case .top:
+      newFrame.size.height = max(startFrame.height + dy, minSize.height)
+    case .topLeft:
+      newFrame.origin.x += dx
+      newFrame.size.width = max(startFrame.width - dx, minSize.width)
+      newFrame.size.height = max(startFrame.height + dy, minSize.height)
+    case .topRight:
+      newFrame.size.width = max(startFrame.width + dx, minSize.width)
+      newFrame.size.height = max(startFrame.height + dy, minSize.height)
+    case .bottomLeft:
+      newFrame.origin.x += dx
+      newFrame.size.width = max(startFrame.width - dx, minSize.width)
+      newFrame.origin.y += dy
+      newFrame.size.height = max(startFrame.height - dy, minSize.height)
+    case .bottomRight:
+      newFrame.size.width = max(startFrame.width + dx, minSize.width)
+      newFrame.origin.y += dy
+      newFrame.size.height = max(startFrame.height - dy, minSize.height)
+    }
+
+    window?.setFrame(newFrame, display: true)
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach { removeTrackingArea($0) }
+    let options: NSTrackingArea.Options = [.mouseMoved, .activeAlways, .inVisibleRect]
+    addTrackingArea(NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil))
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let localPoint = convert(event.locationInWindow, from: nil)
+    if let direction = resizeDirectionAt(localPoint) {
+      setResizeCursor(for: direction)
+    } else {
+      NSCursor.arrow.set()
+    }
+  }
+
+  private func setResizeCursor(for direction: ResizeDirection) {
+    switch direction {
+    case .top, .bottom: NSCursor.resizeUpDown.set()
+    case .left, .right: NSCursor.resizeLeftRight.set()
+    case .topLeft, .bottomRight:
+      NSCursor.crosshair.set()
+    case .topRight, .bottomLeft:
+      NSCursor.crosshair.set()
+    }
   }
 
   // MARK: - Keyboard
@@ -345,14 +588,18 @@ final class OverlayView: NSView {
       return
     }
 
+    loadImage(image, title: url.lastPathComponent, shouldFit: false)
+  }
+
+  func loadImage(_ image: NSImage, title: String, shouldFit: Bool) {
     imageNaturalSize = image.size
     imageView.image = image
     hintLabel.isHidden = true
     revealFraction = 0
     revealSlider.value = 0
     revealSlider.isHidden = false
-    titleLabel.stringValue = url.lastPathComponent
-    if window?.frame.size.width == 720 && window?.frame.size.height == 520 {
+    titleLabel.stringValue = title
+    if shouldFit {
       fitToImage()
     }
     applyVisualState()
@@ -463,6 +710,8 @@ final class OverlayView: NSView {
 
     openButton.target = self
     openButton.action = #selector(openImage)
+    figmaButton.target = self
+    figmaButton.action = #selector(openFigma)
     fitButton.target = self
     fitButton.action = #selector(fitToImageAction)
     closeButton.target = self
@@ -491,7 +740,7 @@ final class OverlayView: NSView {
       $0.action = #selector(sliderChanged)
     }
 
-    controlsView.addArrangedSubview(buttonRow([openButton, fitButton, closeButton], fillsBackground: true))
+    controlsView.addArrangedSubview(buttonRow([openButton, figmaButton, fitButton, closeButton], fillsBackground: true))
     controlsView.addArrangedSubview(buttonRow([lockButton, clickThroughButton], fillsBackground: false))
     controlsView.addArrangedSubview(sliderRow(label: "Opacity", slider: opacitySlider, value: opacityValue))
     controlsView.addArrangedSubview(sliderRow(label: "Rotate", slider: rotationSlider, value: rotationValue))
@@ -565,6 +814,10 @@ final class OverlayView: NSView {
     onRequestOpenImage?()
   }
 
+  @objc private func openFigma() {
+    onRequestOpenFigma?()
+  }
+
   @objc private func fitToImageAction() {
     fitToImage()
   }
@@ -597,7 +850,7 @@ final class OverlayView: NSView {
   private func contentSize(forImageSize imageSize: NSSize) -> NSSize {
     NSSize(
       width: imageSize.width + controlsWidth,
-      height: max(imageSize.height, 220)
+      height: max(imageSize.height, 140)
     )
   }
 
@@ -747,5 +1000,406 @@ final class RevealSliderView: NSView {
     let usableWidth = max(bounds.width - knobInset * 2, 1)
     value = (point.x - knobInset) / usableWidth
     onValueChanged?(value)
+  }
+}
+
+struct FigmaNodeReference {
+  let fileKey: String
+  let nodeId: String
+
+  static func parse(_ rawValue: String) throws -> FigmaNodeReference {
+    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let components = URLComponents(string: trimmed),
+          let host = components.host?.lowercased(),
+          host == "figma.com" || host.hasSuffix(".figma.com") else {
+      throw FigmaImportError.invalidURL
+    }
+
+    let pathParts = components.path.split(separator: "/").map(String.init)
+    guard let kindIndex = pathParts.firstIndex(where: { $0 == "design" || $0 == "file" }),
+          pathParts.indices.contains(kindIndex + 1) else {
+      throw FigmaImportError.missingFileKey
+    }
+
+    let fileKey = pathParts[kindIndex + 1]
+    guard !fileKey.isEmpty else {
+      throw FigmaImportError.missingFileKey
+    }
+
+    guard let rawNodeId = components.queryItems?.first(where: { $0.name == "node-id" })?.value,
+          !rawNodeId.isEmpty else {
+      throw FigmaImportError.missingNodeId
+    }
+
+    return FigmaNodeReference(fileKey: fileKey, nodeId: rawNodeId.replacingOccurrences(of: "-", with: ":"))
+  }
+}
+
+enum FigmaImportError: LocalizedError {
+  case invalidURL
+  case missingFileKey
+  case missingNodeId
+  case missingToken
+  case unauthorized
+  case renderFailed
+  case missingRenderedImage
+  case downloadFailed
+  case imageDecodeFailed
+  case keychainSaveFailed
+  case network(Error)
+
+  var errorDescription: String? {
+    switch self {
+    case .invalidURL:
+      return "Enter a valid Figma node URL."
+    case .missingFileKey:
+      return "The Figma URL is missing a file key."
+    case .missingNodeId:
+      return "The Figma URL must include a selected node id."
+    case .missingToken:
+      return "Enter a Figma personal access token."
+    case .unauthorized:
+      return "Figma rejected the token. Check that it is valid and has access to this file."
+    case .renderFailed:
+      return "Figma could not render this node."
+    case .missingRenderedImage:
+      return "Figma did not return an image for this node."
+    case .downloadFailed:
+      return "The rendered Figma image could not be downloaded."
+    case .imageDecodeFailed:
+      return "The downloaded Figma image could not be opened."
+    case .keychainSaveFailed:
+      return "The Figma token could not be saved to Keychain."
+    case .network(let error):
+      return error.localizedDescription
+    }
+  }
+}
+
+final class FigmaClient {
+  private struct ImagesResponse: Decodable {
+    let images: [String: String?]
+    let err: String?
+  }
+
+  func downloadNodeImage(reference: FigmaNodeReference, token: String, completion: @escaping (Result<NSImage, Error>) -> Void) {
+    fetchImageURL(reference: reference, token: token) { result in
+      switch result {
+      case .success(let imageURL):
+        self.downloadImage(from: imageURL, completion: completion)
+      case .failure(let error):
+        completion(.failure(error))
+      }
+    }
+  }
+
+  private func fetchImageURL(reference: FigmaNodeReference, token: String, completion: @escaping (Result<URL, Error>) -> Void) {
+    var components = URLComponents()
+    components.scheme = "https"
+    components.host = "api.figma.com"
+    components.path = "/v1/images/\(reference.fileKey)"
+    components.queryItems = [
+      URLQueryItem(name: "ids", value: reference.nodeId),
+      URLQueryItem(name: "format", value: "png"),
+      URLQueryItem(name: "scale", value: "1"),
+    ]
+
+    guard let url = components.url else {
+      completion(.failure(FigmaImportError.invalidURL))
+      return
+    }
+
+    var request = URLRequest(url: url)
+    request.setValue(token, forHTTPHeaderField: "X-Figma-Token")
+
+    URLSession.shared.dataTask(with: request) { data, response, error in
+      if let error {
+        completion(.failure(FigmaImportError.network(error)))
+        return
+      }
+
+      if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+        completion(.failure(FigmaImportError.unauthorized))
+        return
+      }
+
+      guard let data else {
+        completion(.failure(FigmaImportError.renderFailed))
+        return
+      }
+
+      do {
+        let decoded = try JSONDecoder().decode(ImagesResponse.self, from: data)
+        if decoded.err != nil {
+          completion(.failure(FigmaImportError.renderFailed))
+          return
+        }
+        guard let rawImageURL = decoded.images[reference.nodeId] ?? nil,
+              let imageURL = URL(string: rawImageURL) else {
+          completion(.failure(FigmaImportError.missingRenderedImage))
+          return
+        }
+        completion(.success(imageURL))
+      } catch {
+        completion(.failure(FigmaImportError.renderFailed))
+      }
+    }.resume()
+  }
+
+  private func downloadImage(from url: URL, completion: @escaping (Result<NSImage, Error>) -> Void) {
+    URLSession.shared.dataTask(with: url) { data, response, error in
+      if let error {
+        completion(.failure(FigmaImportError.network(error)))
+        return
+      }
+
+      if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
+        completion(.failure(FigmaImportError.downloadFailed))
+        return
+      }
+
+      guard let data else {
+        completion(.failure(FigmaImportError.downloadFailed))
+        return
+      }
+      guard let image = NSImage(data: data) else {
+        completion(.failure(FigmaImportError.imageDecodeFailed))
+        return
+      }
+      completion(.success(image))
+    }.resume()
+  }
+}
+
+final class KeychainTokenStore {
+  private let service = "PerfectPixelFloating"
+  private let account = "figma-token"
+
+  func loadToken() -> String? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess,
+          let data = item as? Data,
+          let token = String(data: data, encoding: .utf8) else {
+      return nil
+    }
+    return token
+  }
+
+  func saveToken(_ token: String) throws {
+    let data = Data(token.utf8)
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+
+    let attributes: [String: Any] = [
+      kSecValueData as String: data,
+    ]
+
+    let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    if status == errSecSuccess {
+      return
+    }
+
+    if status == errSecItemNotFound {
+      var addQuery = query
+      addQuery[kSecValueData as String] = data
+      let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+      guard addStatus == errSecSuccess else {
+        throw FigmaImportError.keychainSaveFailed
+      }
+      return
+    }
+
+    throw FigmaImportError.keychainSaveFailed
+  }
+
+  func deleteToken() {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+    SecItemDelete(query as CFDictionary)
+  }
+}
+
+final class EditingShortcutPanel: NSPanel {
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    guard flags.contains(.command),
+          !flags.contains(.control),
+          !flags.contains(.option),
+          let key = event.charactersIgnoringModifiers?.lowercased() else {
+      return super.performKeyEquivalent(with: event)
+    }
+
+    let action: Selector?
+    switch key {
+    case "x":
+      action = #selector(NSText.cut(_:))
+    case "c":
+      action = #selector(NSText.copy(_:))
+    case "v":
+      action = #selector(NSText.paste(_:))
+    case "a":
+      action = #selector(NSText.selectAll(_:))
+    case "z":
+      action = flags.contains(.shift) ? Selector(("redo:")) : Selector(("undo:"))
+    default:
+      action = nil
+    }
+
+    guard let action else {
+      return super.performKeyEquivalent(with: event)
+    }
+
+    return NSApp.sendAction(action, to: nil, from: self) || super.performKeyEquivalent(with: event)
+  }
+}
+
+final class FigmaImportWindowController: NSWindowController {
+  var onImport: ((String, String, Bool) -> Void)?
+  var onCancel: (() -> Void)?
+  var onClosed: (() -> Void)?
+
+  private let urlField = NSTextField()
+  private let tokenField = NSSecureTextField()
+  private let saveTokenButton = NSButton(checkboxWithTitle: "Save token in Keychain", target: nil, action: nil)
+  private let messageLabel = NSTextField(labelWithString: "")
+  private let importButton = NSButton(title: "Import", target: nil, action: nil)
+  private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+
+  init(savedToken: String?) {
+    let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 220))
+    let panel = EditingShortcutPanel(
+      contentRect: contentView.frame,
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: false
+    )
+    panel.title = "Open Figma Node"
+    panel.contentView = contentView
+    panel.isReleasedWhenClosed = false
+    panel.hidesOnDeactivate = false
+
+    super.init(window: panel)
+
+    configure(savedToken: savedToken)
+    panel.delegate = self
+  }
+
+  required init?(coder: NSCoder) {
+    nil
+  }
+
+  func showError(_ message: String) {
+    messageLabel.textColor = NSColor.systemRed
+    messageLabel.stringValue = message
+  }
+
+  func setLoading(_ loading: Bool, message: String) {
+    importButton.isEnabled = !loading
+    cancelButton.isEnabled = true
+    urlField.isEnabled = !loading
+    tokenField.isEnabled = !loading
+    saveTokenButton.isEnabled = !loading
+    messageLabel.textColor = NSColor.secondaryLabelColor
+    messageLabel.stringValue = message
+  }
+
+  func focusURLField() {
+    window?.makeFirstResponder(urlField)
+  }
+
+  private func configure(savedToken: String?) {
+    guard let contentView = window?.contentView else { return }
+
+    let titleLabel = NSTextField(labelWithString: "Import a selected Figma node")
+    titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+
+    let urlLabel = NSTextField(labelWithString: "Node URL")
+    let tokenLabel = NSTextField(labelWithString: "Token")
+
+    urlField.placeholderString = "https://www.figma.com/design/...?...node-id=1-2"
+    tokenField.placeholderString = "Figma personal access token"
+    tokenField.stringValue = savedToken ?? ""
+
+    saveTokenButton.target = self
+    saveTokenButton.state = .on
+
+    messageLabel.lineBreakMode = .byWordWrapping
+    messageLabel.maximumNumberOfLines = 2
+    messageLabel.textColor = NSColor.secondaryLabelColor
+
+    importButton.target = self
+    importButton.action = #selector(importPressed)
+    importButton.keyEquivalent = "\r"
+    cancelButton.target = self
+    cancelButton.action = #selector(cancelPressed)
+    cancelButton.keyEquivalent = "\u{1b}"
+
+    [titleLabel, urlLabel, urlField, tokenLabel, tokenField, saveTokenButton, messageLabel, importButton, cancelButton].forEach {
+      $0.translatesAutoresizingMaskIntoConstraints = false
+      contentView.addSubview($0)
+    }
+
+    NSLayoutConstraint.activate([
+      titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+      titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+      titleLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 18),
+
+      urlLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+      urlLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 18),
+      urlLabel.widthAnchor.constraint(equalToConstant: 70),
+
+      urlField.leadingAnchor.constraint(equalTo: urlLabel.trailingAnchor, constant: 10),
+      urlField.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      urlField.centerYAnchor.constraint(equalTo: urlLabel.centerYAnchor),
+
+      tokenLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+      tokenLabel.topAnchor.constraint(equalTo: urlLabel.bottomAnchor, constant: 16),
+      tokenLabel.widthAnchor.constraint(equalTo: urlLabel.widthAnchor),
+
+      tokenField.leadingAnchor.constraint(equalTo: tokenLabel.trailingAnchor, constant: 10),
+      tokenField.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      tokenField.centerYAnchor.constraint(equalTo: tokenLabel.centerYAnchor),
+
+      saveTokenButton.leadingAnchor.constraint(equalTo: tokenField.leadingAnchor),
+      saveTokenButton.topAnchor.constraint(equalTo: tokenField.bottomAnchor, constant: 12),
+
+      messageLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+      messageLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      messageLabel.topAnchor.constraint(equalTo: saveTokenButton.bottomAnchor, constant: 14),
+
+      cancelButton.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      cancelButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -18),
+      importButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -10),
+      importButton.centerYAnchor.constraint(equalTo: cancelButton.centerYAnchor),
+    ])
+  }
+
+  @objc private func importPressed() {
+    onImport?(urlField.stringValue, tokenField.stringValue, saveTokenButton.state == .on)
+  }
+
+  @objc private func cancelPressed() {
+    onCancel?()
+  }
+}
+
+extension FigmaImportWindowController: NSWindowDelegate {
+  func windowWillClose(_ notification: Notification) {
+    onClosed?()
   }
 }
