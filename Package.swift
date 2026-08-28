@@ -17,5 +17,9 @@ let package = Package(
     .executableTarget(
       name: "PerfectPixelFloating"
     ),
+    .testTarget(
+      name: "PerfectPixelFloatingTests",
+      dependencies: ["PerfectPixelFloating"]
+    ),
   ]
 )
